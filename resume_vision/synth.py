@@ -19,6 +19,22 @@ HEAD = {"exp": ["EXPERIENCE", "WORK EXPERIENCE", "EMPLOYMENT HISTORY"],
 
 
 def resume(r):
+    """
+    Generate one synthetic resume.
+
+    Contents: placeholder name line, example.com email and 555 phone number; a summary with
+    probability 0.5; 0 to 4 consecutive jobs counting back from 2026 (1 to 3 years each,
+    the most recent ending "Present"), each with 1 to 3 bullets, of which about 35% include
+    a percentage; one education line with a year from 2015 to 2028; 2 to 12 distinct
+    skills. Section order and heading wording are randomised. With no jobs, the experience
+    section is omitted.
+
+    Args:
+        r: random.Random instance.
+
+    Returns:
+        Newline-separated page text.
+    """
     n = r.randint(100, 999)
     out = [f"APPLICANT {n}", f"applicant{n}@example.com | (555) 010-{r.randint(0, 9999):04d}"]
     if r.random() < .5:
@@ -43,6 +59,16 @@ def resume(r):
 
 
 def job_ad(r):
+    """
+    Generate a synthetic job advertisement (negative class) containing responsibilities,
+    requirements, a skills list and benefits text.
+
+    Args:
+        r: random.Random instance.
+
+    Returns:
+        Newline-separated page text.
+    """
     return "\n".join([
         f"{r.choice(ORGS)} is hiring: {r.choice(ROLES)}", "About the role",
         "We are looking for a motivated person to join our team.", "Responsibilities",
@@ -53,6 +79,16 @@ def job_ad(r):
 
 
 def cover_letter(r):
+    """
+    Generate a synthetic cover letter (negative class) with salutation, short body
+    mentioning two skills, and sign-off.
+
+    Args:
+        r: random.Random instance.
+
+    Returns:
+        Newline-separated page text.
+    """
     return "\n".join([
         "Dear Hiring Manager,",
         f"I am writing to apply for the {r.choice(ROLES)} position at {r.choice(ORGS)}.",
@@ -63,12 +99,33 @@ def cover_letter(r):
 
 
 def invoice(r):
+    """
+    Generate a synthetic invoice (negative class) with a number, customer line, four item
+    rows with quantity and price, then "Subtotal", "Tax" and payment-term lines that carry
+    no amounts.
+
+    Args:
+        r: random.Random instance.
+
+    Returns:
+        Newline-separated page text.
+    """
     rows = [f"{r.choice(THINGS)}  qty {r.randint(1, 9)}  ${r.randint(5, 400)}.00" for _ in range(4)]
     return "\n".join([f"INVOICE #{r.randint(1000, 9999)}", r.choice(ORGS), "Bill to: Sample Customer",
                       *rows, "Subtotal", "Tax", "Total due within 30 days"])
 
 
 def memo(r):
+    """
+    Generate a synthetic office memo (negative class) with To, From and Subject lines and
+    a short body.
+
+    Args:
+        r: random.Random instance.
+
+    Returns:
+        Newline-separated page text.
+    """
     return "\n".join([
         "MEMORANDUM", "To: All staff", f"From: {r.choice(ROLES)}",
         f"Subject: {r.choice(THINGS)}",
@@ -78,6 +135,15 @@ def memo(r):
 
 
 def article(r):
+    """
+    Generate a synthetic news article (negative class) of a headline and four sentences.
+
+    Args:
+        r: random.Random instance.
+
+    Returns:
+        Newline-separated page text.
+    """
     return "\n".join([
         f"How {r.choice(SKILLS)} is changing the workshop",
         f"Researchers at {r.choice(ORGS)} say experience matters more than ever.",
@@ -90,7 +156,17 @@ NOT_RESUME = [job_ad, cover_letter, invoice, memo, article]
 
 
 def dataset(n, seed=0):
-    """n resumes and n non-resumes, as (texts, labels)."""
+    """
+    Build a labelled dataset that is deterministic for a given seed.
+
+    Args:
+        n: number of resumes, and also the number of non-resumes.
+        seed: seed for random.Random.
+
+    Returns:
+        (texts, labels): n resumes labelled 1 followed by n documents labelled 0, each
+        negative drawn uniformly from NOT_RESUME generators.
+    """
     r = random.Random(seed)
     texts = [resume(r) for _ in range(n)] + [r.choice(NOT_RESUME)(r) for _ in range(n)]
     return texts, [1] * n + [0] * n

@@ -1,6 +1,6 @@
 # Arm: resume vision pipeline plan (OCR, classify, score)
 
-Status: portfolio / joke project (decided by the user, 26 Nov 2026): every resume is judged not good enough and trashed. Steps 1-3 are drafted (`scan_ocr.py`, `judge.py`, `synth.py`), tested on synthetic pages only. No webcam test, no arm motion yet. The robot is named Bezotron9000; all robot code lives in the Desktop folder `Bezotron9000` (code in `resume_vision/`, this plan in `docs/`). Nothing pushed to a repo.
+Status: portfolio project. Every page classified as a resume receives action `trash`. Steps 1-3 are drafted (`scan_ocr.py`, `judge.py`, `synth.py`), tested on synthetic pages only. No webcam test, no arm motion yet. The robot is named Bezotron9000; all robot code lives in the Desktop folder `Bezotron9000` (code in `resume_vision/`, this plan in `docs/`). Nothing pushed to a repo.
 
 ## 0. What is built
 Run: `python judge.py train`, then `python scan_ocr.py | python judge.py judge`.
@@ -70,7 +70,7 @@ Start with Tesseract (runs on CPU, simple install). Keep OCR behind one function
 - If labels come from the rubric, the model only relearns the rubric.
 - Features: years of experience, degree level, required skills matched, quantified results. Exclude name, address, photo, gender, age and graduation year; others can still act as proxies.
 
-## 7. Use on real applicants (not intended; satire only, use fake resumes)
+## 7. Use on real applicants (not intended; test with fake resumes)
 NYC Local Law 144 requires a bias audit and candidate notice for covered automated hiring tools. Illinois HB 3773 (effective 1 Jan 2026) covers discriminatory effect and notice. Other states have rules too. Get legal review before any real use. Keep resumes local, delete images, use fake resumes for the demo.
 
 ## 8. Open questions
