@@ -51,7 +51,7 @@ Reading: lighting plus noise broke OCR; flattening fixed it. Limits: one page, o
 End-to-end run of `scan_ocr.py` on simulated landscape frames with exact corners (3 seeds each): 0.04% at 118 dpi, 0.00% at 236 and 284.
 
 ## 4. OCR engine
-Start with Tesseract (runs on CPU, simple install). Keep OCR behind one function. Try PaddleOCR only if real scans miss the target (multi-column layouts are the likely reason). On ARM64, check the PaddlePaddle wheel version before installing. EasyOCR not evaluated.
+Start with Tesseract. Keep OCR behind one function. Try PaddleOCR only if real scans miss the target. On ARM64, check the PaddlePaddle wheel version before installing. EasyOCR not evaluated.
 
 ## 5. Classifier: logistic regression
 - Features: TF-IDF of words and word pairs, section-heading flags, counts of email, phone, date ranges.
@@ -65,7 +65,7 @@ Start with Tesseract (runs on CPU, simple install). Keep OCR behind one function
 ## 6. Scoring: random forest or boosted trees
 - Blocker: needs a target. What job, and who labels?
 - Step A: written rubric against one job description (baseline, explainable).
-- Step B: collect human labels (a few hundred is a working guess) or pairwise "which is better" choices.
+- Step B: collect human labels or pairwise "which is better" choices.
 - Step C: random forest vs one boosted library (LightGBM or XGBoost), cross-validated against the rubric.
 - If labels come from the rubric, the model only relearns the rubric.
 - Features: years of experience, degree level, required skills matched, quantified results. Exclude name, address, photo, gender, age and graduation year; others can still act as proxies.

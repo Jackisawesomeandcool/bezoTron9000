@@ -3,3 +3,4 @@ opencv-python
 pytesseract
 scikit-learn
 joblib
+pypdfium2
