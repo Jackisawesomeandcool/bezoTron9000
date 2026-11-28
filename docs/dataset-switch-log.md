@@ -271,6 +271,26 @@ Rules were developed on the train split. Validation, full pipeline (Linux worksp
 - A short hand-written new-graduate resume got probability 0.562 (retake).
 - Not checked: whether the part ratings agree with a person's ratings.
 
+## Step 5e: technical skills in the CS check, new weighting (27 Nov 2026)
+Decisions: 5 or more different technical terms anywhere on the page also marks a resume as CS. With no projects section, experience takes the 8 project points (experience 18, education 10).
+
+Experiment, Kaggle resumes flagged CS (all resumes in the folders, before the classifier):
+
+| Rule | Train software | Train non-computing | Val. software | Val. non-computing |
+|---|---|---|---|---|
+| Degree or role (step 5d) | 75.5% | 3.1% | 79.5% | 4.7% |
+| Or 5+ terms in skills section | 76.9% | 3.2% | 80.3% | 4.7% |
+| Or 5+ terms anywhere (used) | 80.7% | 3.4% | 83.6% | 4.7% |
+| 5+ terms anywhere, alone | 59.2% | 0.4% | 68.0% | 0.4% |
+
+The threshold was picked from train and validation results, so the test split is the independent check.
+
+Validation, full pipeline (Linux workspace):
+- Resume, Kaggle (1,134): 320 cs_bin, 743 non_cs_bin, 51 retake, 20 non_resume_bin. Resume-or-not results unchanged.
+- Recognized resumes: software folders 96 of 111 to cs_bin (86.5%); non-computing 23 of 478 (4.8%).
+- 320 scored: median 47.9, 10th to 90th percentile 26.4 to 76.4, maximum 96.4, 12 at 90 or above ("Overqualified"). No projects section on 94%.
+- A missing projects section is no longer given as a rejection reason.
+
 ## Risks to settle with the data in hand
 - Step 4: real resumes against template-made non-resumes would let the classifier separate them by writing style, so its accuracy would mislead.
 - Step 6: `parse()` only finds headings on their own line. Text stored as one long line would give zero features.

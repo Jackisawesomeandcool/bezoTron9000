@@ -26,6 +26,7 @@ from sklearn.preprocessing import FunctionTransformer
 MODEL = Path(__file__).with_name("model.joblib")
 DATA = Path(__file__).resolve().parent.parent / "data"
 LOW, HIGH = 0.35, 0.65      # p <= LOW: not a resume; p >= HIGH: resume; in between: retake
+CS_TECH_MIN = 5             # is_cs(): this many different TECH terms marks a resume as CS
 csv.field_size_limit(10 ** 7)
 HEADINGS = {
     "experience": r"(?:(?:work|professional|relevant|related|teaching|volunteer|internship"
@@ -273,12 +274,15 @@ def is_cs(text):
     """
     Decide by loose text rules whether a resume is a computer science resume.
 
-    Either one is enough:
+    Any one of these is enough:
     1. A computing degree: degrees() finds a "computing" entry (CS, CE, ECE, IT,
        informatics, data science and similar). Studying toward it counts.
     2. A computing role in past work: experience_text() contains a CS_ROLE phrase, such as
-       a title with "software" or "data science". With no work experience, only the degree
-       counts.
+       a title with "software" or "data science". Without work experience this rule does not
+       apply.
+    3. Technical skills: at least CS_TECH_MIN different TECH terms (Python, SQL, Docker and
+       so on) anywhere on the page, with or without work experience. The whole page is used
+       because a skills section often cannot be isolated in OCR text.
 
     Args:
         text: page text.
@@ -286,6 +290,8 @@ def is_cs(text):
     Returns:
         True or False.
     """
+    if tech_terms(text) >= CS_TECH_MIN:
+        return True
     if any(field == "computing" for _, field in degrees(text)):
         return True
     return bool(cs_roles(experience_text(text)))
@@ -295,7 +301,8 @@ def parse(text):
     """
     Rate education, work experience and projects against a computer science applicant.
 
-    A part that is missing scores 0. Years of experience are not used.
+    A part that is missing is returned as 0. total_score() gives a missing projects part's
+    weight to experience. Years of experience are not used.
 
     education, 1-10: best degree entry, as FIELD_BASE (computing 7, related 4, other 1)
         plus level (associate or unspecified 0, bachelor 1, master 2, doctorate 3). A page
@@ -334,17 +341,38 @@ def parse(text):
     return [int(education), int(experience), int(projects)]
 
 
-def total_score(f):
+def earned_points(f):
     """
-    Combine the three part scores into one number out of 100.
+    Add up the part ratings, out of sum(PART_MAX) (28).
+
+    If projects is 0 (no projects section, or one under 5 words), experience takes the
+    projects weight: its rating is multiplied by (10 + 8) / 10, so experience is worth 18
+    points and education 10. Otherwise the three ratings are simply added.
 
     Args:
         f: list as returned by parse().
 
     Returns:
-        Sum of the parts divided by the sum of PART_MAX (28), times 100, to 1 decimal.
+        Float number of points.
     """
-    return round(100 * sum(f) / sum(PART_MAX.values()), 1)
+    education, experience, projects = f
+    if projects == 0:
+        top = PART_MAX["experience"]
+        return education + experience * (top + PART_MAX["projects"]) / top
+    return float(education + experience + projects)
+
+
+def total_score(f):
+    """
+    Convert the part ratings into one score out of 100.
+
+    Args:
+        f: list as returned by parse().
+
+    Returns:
+        earned_points(f) divided by the sum of PART_MAX (28), times 100, to 1 decimal.
+    """
+    return round(100 * earned_points(f) / sum(PART_MAX.values()), 1)
 
 
 def layout_features(texts):
@@ -581,7 +609,8 @@ def rejection(score, f):
     required = max(95.0, score + 0.1), rounded to 1 decimal, so it is always above the
     score. For scores of 90 or more the reason is fixed. Otherwise one reason is chosen
     with random.choice (unseeded) from those whose condition holds (a part below its
-    maximum) plus one unconditional fallback.
+    maximum) plus one unconditional fallback. A missing projects section is never given as
+    a reason, because it is not scored.
 
     Args:
         score: total_score() output, 0-100.
@@ -601,9 +630,7 @@ def rejection(score, f):
         reasons.append("No work experience found. We only hire new grads who have had three jobs.")
     elif experience < PART_MAX["experience"]:
         reasons.append(f"Your experience is a {experience} out of 10. We imagined an 11.")
-    if projects == 0:
-        reasons.append("No projects found. Have you considered building a robot that bins resumes?")
-    elif projects < PART_MAX["projects"]:
+    if 0 < projects < PART_MAX["projects"]:
         reasons.append(f"Your projects scored {projects} of 8. The intern we imagined shipped 47.")
     reasons.append("We went with a candidate who does not exist.")
     return required, random.choice(reasons)
@@ -649,7 +676,7 @@ def judge(text, model, ok=True):
     score = total_score(f)
     required, reason = rejection(score, f)
     return {"action": "cs_bin", "kind": "cs_resume", "p_resume": round(p, 3), "score": score,
-            "points": sum(f), "required": required,
+            "points": round(earned_points(f), 1), "required": required,
             "parts": dict(zip(FEATURES, f)), "reason": reason}
 
 
