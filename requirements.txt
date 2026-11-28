@@ -4,3 +4,6 @@ pytesseract
 scikit-learn
 joblib
 pypdfium2
+pandas
+pyarrow
+pillow
