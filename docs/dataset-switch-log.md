@@ -291,6 +291,55 @@ Validation, full pipeline (Linux workspace):
 - 320 scored: median 47.9, 10th to 90th percentile 26.4 to 76.4, maximum 96.4, 12 at 90 or above ("Overqualified"). No projects section on 94%.
 - A missing projects section is no longer given as a rejection reason.
 
+## Step 5f: live camera sorting (27 Nov 2026)
+
+Goal: classify pages live from a camera, without corner calibration. Chosen: read automatically once a page is
+still; find the page anywhere in view. Script: `resume_vision/live_scan.py`. `judge.py` and `scan_ocr.py` are unchanged.
+
+### Run (Mac)
+1. `cd ~/Desktop/Robot_arm/Bezotron9000` and `source .venv/bin/activate`
+2. `python resume_vision/live_scan.py --list` prints the camera numbers that deliver frames.
+3. `python resume_vision/live_scan.py --camera N` opens the preview. q or Esc quits, r reads again.
+
+Options: `--text` also prints the text read; `--video FILE` uses a recording; `--no-window` hides the preview;
+`--width`/`--height` request a frame size (default 3840x2160; the size obtained is printed at start).
+
+### Flow per frame
+find the page, track it, wait 1 s of stillness, take the sharpest frame, then (background thread) flatten the
+perspective, OCR, and `judge.judge()`. The preview shows the bin, reason, word count, OCR confidence and approximate dpi.
+
+### Methods
+| Method | What it does | Technical detail |
+|---|---|---|
+| `find_page` | Locates the page corners | 800 px copy; Otsu bright mask and Canny edges; 4-corner convex hull, 4% to 95% of frame, contour fills 85% of hull, side ratio at most 2.2; paper-bright candidates first, then largest |
+| `order_corners`, `side_lengths`, `align_corners` | Consistent corner numbering | Sort by angle; match the earlier numbering so pages near 45 degrees stay stable |
+| `warp_page`, `page_image` | Flat upright page | Perspective transform; portrait; long side 3300 px; 0.8% inset |
+| `read_page` | Text to bin | `flatten`, `deskew`, `ocr`; tries 180 degrees if confidence is under 75 or words under 15; unreadable if confidence under 70 or words under 15 |
+| `thumbnail`, `same_page` | Notices a changed page | 192x256 detail image; best correlation within 6 px, threshold 0.6; blank surfaces handled separately |
+| `Tracker` | searching, settling, reading, shown | Still: corners move under 1.2% of diagonal for 1 s; re-read after 3 differing frames; lost after 0.7 s; stale results dropped |
+| `OpenCVSource` | Webcam, iPhone on Mac, video file | MJPG, requested size, falls back to default size |
+| `PiCameraSource` | Pi camera module (`--camera picam`) | picamera2, continuous autofocus if offered. Untested |
+| `draw`, `list_cameras`, `main` | Preview, camera list, loop | One worker thread; one JSON line per accepted result |
+
+### Tests (Linux workspace, 2 cores; synthetic 1920x1080 footage, not a real camera)
+- Page detection, still pages on dark, wood-grain and gray tables: 336 frames each, none missed or wrong; empty table never detected as a page (0 of 12 each).
+- Videos on dark, wood, gray and light tables: 7 text pages per table (CS, nurse, recipe swapped in place, upside down, sideways, 45 degrees, CS again) all got the expected bin.
+- Time to read: 1.5 to 2.0 s per page, 3.1 to 3.6 s upside down. Detection per frame: 11 ms at 1080p, 23 ms at 4K.
+- Real-time playback with background reading: 6 of 7. The upside-down page left before its reading finished (3 s on screen).
+- Page size in these tests was about 82 dpi with clean rendered text. Real camera images are likely harder.
+- Found and fixed: a recipe swapped in place of a resume went unnoticed (old brightness-difference test); wood grain sometimes produced a large false outline.
+
+### Known limits
+- Dark book cover with large white title: RETAKE (0 to 4 words) on wood, gray and light tables; not detected on the dark table. Pages under 15 words never reach the non-resume bin.
+- Two nearly identical resumes swapped with no gap are not re-read (correlation 0.92). Remove the page briefly or press r.
+- Needs a contrasting background; a covered edge or a page leaving the view can stop detection.
+- Not tested: real camera, preview window on screen, Pi hardware.
+
+### Porting to the Pi
+- USB webcam: same OpenCV source; the camera number may differ.
+- Pi camera module: `--camera picam`.
+- Install Tesseract on the Pi; use the scikit-learn version that saved `model.joblib` (or retrain there). Pi reading speed is unmeasured.
+
 ## Risks to settle with the data in hand
 - Step 4: real resumes against template-made non-resumes would let the classifier separate them by writing style, so its accuracy would mislead.
 - Step 6: `parse()` only finds headings on their own line. Text stored as one long line would give zero features.
