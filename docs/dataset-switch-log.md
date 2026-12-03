@@ -340,6 +340,21 @@ perspective, OCR, and `judge.judge()`. The preview shows the bin, reason, word c
 - Pi camera module: `--camera picam`.
 - Install Tesseract on the Pi; use the scikit-learn version that saved `model.joblib` (or retrain there). Pi reading speed is unmeasured.
 
+## Step 5g: less strict stillness check (2 Dec 2026)
+
+Problem reported: with a phone as camera, the preview often stayed on "Hold still". Change in
+`live_scan.py` only. This replaces the Tracker timing and tolerance figures in step 5f. Not tested.
+
+| Change | Detail |
+|---|---|
+| Movement reference | Measured from the last steady frame, not from where the timer started |
+| Brief jumps | Timer restarts only after `MOVE_FRAMES` = 3 moving frames in a row; those frames are never read |
+| Settings | `MOVE_TOL` 0.012 to 0.02, `STILL_SECONDS` 1.0 to 0.5 |
+| Reading and shown | Reference follows slow drift; jump limit is 3 x `MOVE_TOL` (now 6%, was 3.6%) |
+| Preview | Shows movement against the limit, percent steady, or "page outline lost" |
+
+Previous version: `resume_vision/live_scan.py.bak`.
+
 ## Risks to settle with the data in hand
 - Step 4: real resumes against template-made non-resumes would let the classifier separate them by writing style, so its accuracy would mislead.
 - Step 6: `parse()` only finds headings on their own line. Text stored as one long line would give zero features.

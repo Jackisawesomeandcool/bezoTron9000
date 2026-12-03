@@ -5,3 +5,6 @@ model.joblib
 corners.json
 debug_page.png
 data/
+arm/demonstrations/
+arm/hand_landmarker.task
+arm/hand_landmarker.part

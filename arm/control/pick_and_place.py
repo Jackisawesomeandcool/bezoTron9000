@@ -1,703 +1,346 @@
 #!/usr/bin/env python3
-"""Plan, preview and optionally execute one pick-and-place task."""
+"""Plan a suction pick-and-place, preview it, and optionally run it on the arm.
+
+Without --send nothing leaves the computer: the plan runs against a simulator.
+
+    python arm/control/pick_and_place.py --bin cs_bin
+    python arm/control/pick_and_place.py --bin cs_bin --send --port /dev/cu.usbmodemXXXX
+    python arm/control/pick_and_place.py --goto 213 -86 150 --send --host 100.x.y.z
+    python arm/control/pick_and_place.py --park
+"""
 
 from __future__ import annotations
 
 import argparse
 import math
 import os
-import socket
-import time
-from dataclasses import dataclass
-from typing import Sequence
+from dataclasses import astuple, dataclass
+from typing import Callable, Sequence
 
-import numpy as np
-
+import arm_config as config
+from arm_link import ArmLink, ArmLinkError, open_link
 from robot_inverse_kinematics import (
-    CONTROL_NAMES,
-    IK_CONTROL_LIMITS_DEG,
-    IKError,
-    J1_BACKLASH_DEG,
-    J1_BACKLASH_FAST_DEG,
-    J1_BACKLASH_FAST_INTERVAL_S,
-    J1_BACKLASH_SLOW_INTERVAL_S,
-    J1_COMMAND_STEP_DEG,
-    J1_NEGATIVE_OFFSET_DEG,
-    J1_POSITIVE_OFFSET_DEG,
-    control_to_joint,
-    controls_within_limits,
-    joint_to_control,
-    solve_ik,
+    JOINT_NAMES, PARK, IKError, JointAngles, forward_kinematics, limit_violations,
+    solve_ik, to_command,
 )
 
-
-DEFAULT_ROBOT_IP = os.environ.get("ROBOT_IP", "127.0.0.1")
-DEFAULT_ROBOT_PORT = 5005
-DEFAULT_RATE_HZ = 10.0
-DEFAULT_LIFT_MM = 60.0
-DEFAULT_GRIPPER_OPEN_DEG = 170.0
-DEFAULT_GRIPPER_CLOSED_DEG = 110.0
-
-JOINT_SPEED_DEG_S = 5.0
-VERTICAL_SPEED_MM_S = 15.0
-TRANSFER_SPEED_MM_S = 20.0
-GRIPPER_DURATION_S = 5.0
-GRIPPER_HOLD_S = 2.0
-MAX_CONTROL_STEP_DEG = 5.0
-J2_TO_J4_COMMAND_STEP_DEG = 3.0
-J6_COMMAND_STEP_DEG = 5.0
+Point = tuple[float, float, float]
+# Peak speed of a minimum-jerk move is 1.875 times its average speed.
+PEAK_FACTOR = 1.875
 
 
 @dataclass(frozen=True)
-class Frame:
-    time_s: float
+class Step:
+    """Send one command (a pose or a vacuum setting), then wait ``duration_s``."""
+
     phase: str
-    q_rad: tuple[float, float, float, float, float]
-    control_deg: tuple[float, float, float, float, float]
+    duration_s: float
+    angles: JointAngles | None = None
+    vacuum: tuple[bool, bool] | None = None  # (pump, valve)
 
 
-@dataclass(frozen=True)
-class ActuatorCommand:
-    time_s: float
-    phase: str
-    control_deg: tuple[float, float, float, float, float]
-    j1_ideal_deg: float
-    j1_quantized_deg: float
-    j1_offset_deg: float
-    j1_direction: int
+def minimum_jerk(fraction: float) -> float:
+    """0 -> 1 with zero speed and acceleration at both ends."""
+
+    return fraction**3 * (10.0 - 15.0 * fraction + 6.0 * fraction**2)
 
 
-def _vector(values: Sequence[float], size: int, name: str) -> np.ndarray:
-    result = np.asarray(values, dtype=float)
-    if result.shape != (size,) or not np.all(np.isfinite(result)):
-        raise ValueError(f"{name} must contain {size} finite values")
-    return result
+def _timed_path(phase: str, pose_at: Callable[[float], JointAngles], duration_s: float,
+                speed: float) -> list[Step]:
+    """Sample pose_at(0..1) at the command rate, slowing down until no joint is too fast."""
 
-
-def _minimum_jerk(fraction: float) -> float:
-    return (
-        10.0 * fraction**3
-        - 15.0 * fraction**4
-        + 6.0 * fraction**5
-    )
-
-
-def _interval_count(duration_s: float, rate_hz: float) -> int:
-    return max(1, int(math.ceil(duration_s * rate_hz)))
-
-
-def _frame(
-    time_s: float,
-    phase: str,
-    q_rad: Sequence[float],
-    gripper_deg: float,
-) -> Frame:
-    q = _vector(q_rad, 5, "q_rad")
-    controls = joint_to_control(q, gripper_deg)
-    return Frame(
-        time_s=float(time_s),
-        phase=phase,
-        q_rad=tuple(float(value) for value in q),
-        control_deg=tuple(float(value) for value in controls),
-    )
-
-
-def _append_joint_segment(
-    frames: list[Frame],
-    phase: str,
-    end_q_rad: Sequence[float],
-    gripper_deg: float,
-    rate_hz: float,
-    speed_scale: float,
-) -> None:
-    start_q = np.asarray(frames[-1].q_rad)
-    end_q = _vector(end_q_rad, 5, "end_q_rad")
-    largest_change_deg = float(
-        np.max(np.abs(np.degrees(end_q[:4] - start_q[:4])))
-    )
-    duration_s = max(2.0, largest_change_deg / JOINT_SPEED_DEG_S) / speed_scale
-    intervals = _interval_count(duration_s, rate_hz)
-    start_time = frames[-1].time_s
-
-    for index in range(1, intervals + 1):
-        fraction = index / intervals
-        blend = _minimum_jerk(fraction)
-        q = start_q + blend * (end_q - start_q)
-        q[4] = 0.0
-        frames.append(
-            _frame(
-                start_time + duration_s * fraction,
-                phase,
-                q,
-                gripper_deg,
-            )
+    dt = 1.0 / config.COMMAND_RATE_HZ
+    count = max(1, math.ceil(duration_s / dt))
+    for _ in range(8):
+        poses = [pose_at(minimum_jerk(i / count)) for i in range(count + 1)]
+        worst = max(
+            abs(getattr(b, n) - getattr(a, n)) / (config.JOINT_MAX_DEG_S[n] * speed * dt)
+            for a, b in zip(poses, poses[1:]) for n in JOINT_NAMES
         )
+        if worst <= 1.02:
+            return [Step(phase, dt, angles=pose) for pose in poses[1:]]
+        count = math.ceil(count * worst)
+    raise IKError(f"{phase}: a joint would have to jump; choose a different point")
 
 
-def _append_cartesian_segment(
-    frames: list[Frame],
-    phase: str,
-    start_xyz_mm: Sequence[float],
-    end_xyz_mm: Sequence[float],
-    gripper_deg: float,
-    speed_mm_s: float,
-    rate_hz: float,
-    speed_scale: float,
-) -> None:
-    start_xyz = _vector(start_xyz_mm, 3, "start_xyz_mm")
-    end_xyz = _vector(end_xyz_mm, 3, "end_xyz_mm")
-    distance_mm = float(np.linalg.norm(end_xyz - start_xyz))
-    duration_s = max(2.0, distance_mm / speed_mm_s) / speed_scale
-    intervals = _interval_count(duration_s, rate_hz)
-    start_time = frames[-1].time_s
-    q_seed = np.asarray(frames[-1].q_rad)
+def plan_joint_move(phase: str, start: JointAngles, goal: JointAngles, speed: float = 1.0) -> list[Step]:
+    """All joints move together from start to goal. The cup's path is curved."""
 
-    for index in range(1, intervals + 1):
-        fraction = index / intervals
-        target = start_xyz + _minimum_jerk(fraction) * (end_xyz - start_xyz)
-        solution = solve_ik(target, q_seed)
-        q_seed = solution.q_rad
-        frames.append(
-            _frame(
-                start_time + duration_s * fraction,
-                phase,
-                q_seed,
-                gripper_deg,
-            )
-        )
-
-
-def _append_gripper_segment(
-    frames: list[Frame],
-    phase: str,
-    end_gripper_deg: float,
-    rate_hz: float,
-    speed_scale: float,
-) -> None:
-    q = np.asarray(frames[-1].q_rad)
-    start_gripper = frames[-1].control_deg[4]
-    duration_s = GRIPPER_DURATION_S / speed_scale
-    intervals = _interval_count(duration_s, rate_hz)
-    start_time = frames[-1].time_s
-
-    for index in range(1, intervals + 1):
-        fraction = index / intervals
-        gripper = start_gripper + _minimum_jerk(fraction) * (
-            end_gripper_deg - start_gripper
-        )
-        frames.append(
-            _frame(
-                start_time + duration_s * fraction,
-                phase,
-                q,
-                gripper,
-            )
-        )
-
-
-def _append_hold(
-    frames: list[Frame],
-    phase: str,
-    duration_s: float,
-    rate_hz: float,
-) -> None:
-    previous = frames[-1]
-    q = np.asarray(previous.q_rad)
-    gripper = previous.control_deg[4]
-    intervals = _interval_count(duration_s, rate_hz)
-    start_time = previous.time_s
-
-    for index in range(1, intervals + 1):
-        frames.append(
-            _frame(
-                start_time + duration_s * index / intervals,
-                phase,
-                q,
-                gripper,
-            )
-        )
-
-
-def _validate_plan(
-    frames: Sequence[Frame],
-    current_control_deg: np.ndarray,
-) -> None:
-    if not frames:
-        raise ValueError("empty motion plan")
-    if not np.allclose(frames[0].control_deg, current_control_deg, atol=1e-9):
-        raise ValueError("first frame does not match current control angles")
-
-    previous_control = np.asarray(frames[0].control_deg)
-    for index, frame in enumerate(frames):
-        q = np.asarray(frame.q_rad)
-        controls = np.asarray(frame.control_deg)
-        if not math.isclose(float(q[4]), 0.0, abs_tol=1e-10):
-            raise ValueError(f"frame {index}: J5 is not zero")
-        if controls.shape != (5,) or not controls_within_limits(controls):
-            raise ValueError(f"frame {index}: invalid control angles")
-        if index:
-            step = float(np.max(np.abs(controls - previous_control)))
-            if step > MAX_CONTROL_STEP_DEG:
-                raise ValueError(
-                    f"frame {index}: control step {step:.2f} deg exceeds "
-                    f"{MAX_CONTROL_STEP_DEG:.2f} deg"
-                )
-        previous_control = controls
-
-
-def plan_pick_and_place(
-    pick_xyz_mm: Sequence[float],
-    place_xyz_mm: Sequence[float],
-    current_control_deg: Sequence[float],
-    *,
-    lift_mm: float = DEFAULT_LIFT_MM,
-    rate_hz: float = DEFAULT_RATE_HZ,
-    speed_scale: float = 1.0,
-    gripper_open_deg: float = DEFAULT_GRIPPER_OPEN_DEG,
-    gripper_closed_deg: float = DEFAULT_GRIPPER_CLOSED_DEG,
-) -> list[Frame]:
-    """Precompute the complete task; no command is sent from this function."""
-
-    pick = _vector(pick_xyz_mm, 3, "pick_xyz_mm")
-    place = _vector(place_xyz_mm, 3, "place_xyz_mm")
-    current_control = _vector(current_control_deg, 5, "current_control_deg")
-    if not controls_within_limits(current_control):
-        raise ValueError("current control angles exceed preliminary limits")
-    if not (
-        IK_CONTROL_LIMITS_DEG[0, 0]
-        <= current_control[0]
-        <= IK_CONTROL_LIMITS_DEG[0, 1]
-    ):
-        raise ValueError(
-            "current J1 control must be between "
-            f"{IK_CONTROL_LIMITS_DEG[0, 0]:.0f} and "
-            f"{IK_CONTROL_LIMITS_DEG[0, 1]:.0f} degrees to preserve "
-            "backlash-compensation headroom"
-        )
-    if not math.isfinite(lift_mm) or lift_mm <= 0.0:
-        raise ValueError("lift_mm must be positive")
-    if not math.isfinite(rate_hz) or not 2.0 <= rate_hz <= 50.0:
-        raise ValueError("rate_hz must be between 2 and 50")
-    if not math.isfinite(speed_scale) or not 0.1 <= speed_scale <= 2.0:
-        raise ValueError("speed_scale must be between 0.1 and 2.0")
-    frame_rate_hz = min(50.0, rate_hz * max(1.0, speed_scale))
-
-    safe_z = max(float(pick[2]), float(place[2])) + lift_mm
-    pick_above = np.asarray([pick[0], pick[1], safe_z])
-    place_above = np.asarray([place[0], place[1], safe_z])
-
-    current_q = control_to_joint(current_control)
-    frames = [
-        Frame(
-            time_s=0.0,
-            phase="START",
-            q_rad=tuple(float(value) for value in current_q),
-            control_deg=tuple(float(value) for value in current_control),
-        )
-    ]
-
-    _append_gripper_segment(
-        frames,
-        "OPEN",
-        gripper_open_deg,
-        frame_rate_hz,
-        speed_scale,
+    if start == goal:
+        return []
+    duration = max(
+        PEAK_FACTOR * abs(getattr(goal, n) - getattr(start, n)) / (config.JOINT_MAX_DEG_S[n] * speed)
+        for n in JOINT_NAMES
     )
 
-    above_pick_q = solve_ik(pick_above, current_q).q_rad
-    _append_joint_segment(
-        frames,
-        "MOVE_PICK_ABOVE",
-        above_pick_q,
-        gripper_open_deg,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_cartesian_segment(
-        frames,
-        "DESCEND_PICK",
-        pick_above,
-        pick,
-        gripper_open_deg,
-        VERTICAL_SPEED_MM_S,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_gripper_segment(
-        frames,
-        "CLOSE",
-        gripper_closed_deg,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_hold(frames, "HOLD_GRASP", GRIPPER_HOLD_S, frame_rate_hz)
-    _append_cartesian_segment(
-        frames,
-        "LIFT",
-        pick,
-        pick_above,
-        gripper_closed_deg,
-        VERTICAL_SPEED_MM_S,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_cartesian_segment(
-        frames,
-        "TRANSFER",
-        pick_above,
-        place_above,
-        gripper_closed_deg,
-        TRANSFER_SPEED_MM_S,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_cartesian_segment(
-        frames,
-        "LOWER_PLACE",
-        place_above,
-        place,
-        gripper_closed_deg,
-        VERTICAL_SPEED_MM_S,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_gripper_segment(
-        frames,
-        "OPEN",
-        gripper_open_deg,
-        frame_rate_hz,
-        speed_scale,
-    )
-    _append_hold(frames, "HOLD_RELEASE", GRIPPER_HOLD_S, frame_rate_hz)
-    _append_cartesian_segment(
-        frames,
-        "RETREAT",
-        place,
-        place_above,
-        gripper_open_deg,
-        VERTICAL_SPEED_MM_S,
-        frame_rate_hz,
-        speed_scale,
-    )
+    def pose(f: float) -> JointAngles:
+        return JointAngles(*(a + (b - a) * f for a, b in zip(astuple(start), astuple(goal))))
 
-    _validate_plan(frames, current_control)
-    return frames
+    return _timed_path(phase, pose, duration, speed)
 
 
-def _payload(sequence: int, control_deg: Sequence[float]) -> bytes:
-    values = ",".join(str(int(round(value))) for value in control_deg)
-    return f"{sequence}:{values}".encode()
+def plan_vertical(phase: str, start: Point, end_z: float, speed: float = 1.0) -> list[Step]:
+    """Cup moves straight up or down above (start x, start y)."""
+
+    x, y, z = start
+    if z == end_z:
+        return []
+    duration = PEAK_FACTOR * abs(end_z - z) / (config.LINE_MAX_MM_S * speed)
+    return _timed_path(phase, lambda f: solve_ik(x, y, z + (end_z - z) * f), duration, speed)
 
 
-def _prepare_actuator_commands(
-    frames: Sequence[Frame],
-    *,
-    neutralize_j1: bool = False,
-) -> list[ActuatorCommand]:
-    """Quantize arm commands and insert explicit J1 backlash take-up."""
+def plan_carry(phase: str, start: Point, end: Point, speed: float = 1.0) -> list[Step]:
+    """Swing around the base: distance, direction and height change evenly.
 
-    if not frames:
-        raise ValueError("empty motion plan")
+    Unlike a straight line, this never cuts in close to the base between two
+    points on opposite sides.
+    """
 
-    commands: list[ActuatorCommand] = []
+    r0, a0 = math.hypot(start[0], start[1]), math.atan2(start[1], start[0])
+    r1, a1 = math.hypot(end[0], end[1]), math.atan2(end[1], end[0])
+    length = math.hypot(math.hypot(r1 - r0, (a1 - a0) * (r0 + r1) / 2), end[2] - start[2])
+    if length < 1e-9:
+        return []
+    duration = PEAK_FACTOR * length / (config.CARRY_MAX_MM_S * speed)
 
-    def quantize_j1(value_deg: float) -> float:
-        return J1_COMMAND_STEP_DEG * math.floor(
-            value_deg / J1_COMMAND_STEP_DEG + 0.5
+    def pose(f: float) -> JointAngles:
+        r, a = r0 + (r1 - r0) * f, a0 + (a1 - a0) * f
+        return solve_ik(r * math.cos(a), r * math.sin(a), start[2] + (end[2] - start[2]) * f)
+
+    return _timed_path(phase, pose, duration, speed)
+
+
+def check_clearance(steps: Sequence[Step]) -> None:
+    """Refuse a plan that leaves the joint limits or comes too near the table or base."""
+
+    for step in steps:
+        if step.angles is None:
+            continue
+        problems = limit_violations(step.angles)
+        points = forward_kinematics(step.angles)
+        radius = math.hypot(points.tcp[0], points.tcp[1])
+        if points.tcp[2] < config.FLOOR_Z_MM - 0.5:
+            problems.append(f"cup at height {points.tcp[2]:.0f} mm is below the table")
+        if radius < config.MIN_REACH_MM - 1.0:
+            problems.append(f"cup only {radius:.0f} mm from the base axis")
+        if problems:
+            raise IKError(f"{step.phase}: " + "; ".join(problems))
+
+
+def _raise_first(start: JointAngles, speed: float) -> list[Step]:
+    """Steps that lift a low cup to travel height; none if it is already there.
+
+    Lifting straight up is only planned when the cup is pointing down. From any
+    other low pose the safe direction is unknown, so the user must jog.
+    """
+
+    points = forward_kinematics(start)
+    x, y, z = (float(v) for v in points.tcp)
+    if z >= config.MIN_TRAVEL_Z_MM - 0.5:
+        return []
+    if abs(points.tool_elevation_deg + 90.0) > 1.0:
+        raise IKError(
+            f"the cup is only {z:.0f} mm high and not pointing down; jog it above "
+            f"{config.MIN_TRAVEL_Z_MM:.0f} mm first (python arm/bezo_keyboard_driver.py)"
         )
-
-    def quantize_non_j1_controls(
-        controls: np.ndarray,
-        start_controls: np.ndarray,
-    ) -> np.ndarray:
-        """Round J2--J4 and J6 movements from the start pose."""
-
-        quantized_controls = controls.copy()
-        quantized_controls[1:4] = start_controls[1:4] + (
-            J2_TO_J4_COMMAND_STEP_DEG
-            * np.floor(
-                (controls[1:4] - start_controls[1:4])
-                / J2_TO_J4_COMMAND_STEP_DEG
-                + 0.5
-            )
-        )
-        quantized_controls[4] = start_controls[4] + (
-            J6_COMMAND_STEP_DEG
-            * math.floor(
-                (controls[4] - start_controls[4]) / J6_COMMAND_STEP_DEG
-                + 0.5
-            )
-        )
-        return quantized_controls
-
-    def append_command(
-        *,
-        time_s: float,
-        phase: str,
-        controls: np.ndarray,
-        ideal_j1_deg: float,
-        quantized_j1_deg: float,
-        offset: float,
-        motion_direction: int,
-    ) -> None:
-        if not controls_within_limits(controls):
-            raise ValueError(
-                f"{phase}: compensated controls exceed limits: "
-                f"{np.round(controls, 3).tolist()}"
-            )
-        if commands:
-            if time_s <= commands[-1].time_s:
-                raise ValueError("actuator command times must increase")
-            previous = np.asarray(commands[-1].control_deg)
-            step = float(np.max(np.abs(controls - previous)))
-            if step > MAX_CONTROL_STEP_DEG + 1e-9:
-                raise ValueError(
-                    f"{phase}: actuator step {step:.3f} deg exceeds "
-                    f"{MAX_CONTROL_STEP_DEG:.3f} deg"
-                )
-            j2_to_j4_steps = np.abs(controls[1:4] - previous[1:4])
-            if np.any(j2_to_j4_steps > J2_TO_J4_COMMAND_STEP_DEG + 1e-9):
-                raise ValueError(
-                    f"{phase}: J2--J4 command step exceeds "
-                    f"{J2_TO_J4_COMMAND_STEP_DEG:.3f} deg"
-                )
-        commands.append(
-            ActuatorCommand(
-                time_s=float(time_s),
-                phase=phase,
-                control_deg=tuple(float(value) for value in controls),
-                j1_ideal_deg=float(ideal_j1_deg),
-                j1_quantized_deg=float(quantized_j1_deg),
-                j1_offset_deg=float(offset),
-                j1_direction=motion_direction,
-            )
-        )
-
-    first_controls = np.asarray(frames[0].control_deg, dtype=float)
-    previous_ideal = float(first_controls[0])
-    previous_quantized = quantize_j1(previous_ideal)
-    if not math.isclose(
-        previous_ideal,
-        previous_quantized,
-        abs_tol=1e-9,
-    ):
-        raise ValueError(
-            "current J1 control must be aligned to the fixed 5 degree grid"
-        )
-
-    offset_deg = 0.0
-    direction = 0
-    append_command(
-        time_s=frames[0].time_s,
-        phase=frames[0].phase,
-        controls=first_controls,
-        ideal_j1_deg=previous_ideal,
-        quantized_j1_deg=previous_quantized,
-        offset=offset_deg,
-        motion_direction=direction,
-    )
-
-    slow_zone_deg = J1_BACKLASH_DEG - J1_BACKLASH_FAST_DEG
-    if slow_zone_deg <= 0.0:
-        raise ValueError("J1 fast backlash distance must be below total backlash")
-
-    for index, frame in enumerate(frames[1:], start=1):
-        ideal = np.asarray(frame.control_deg, dtype=float)
-        previous_frame = frames[index - 1]
-        nominal_interval_s = frame.time_s - previous_frame.time_s
-        if not math.isfinite(nominal_interval_s) or nominal_interval_s <= 0.0:
-            raise ValueError(
-                f"frame {index}: timestamps must be strictly increasing"
-            )
-
-        quantized = quantize_j1(float(ideal[0]))
-        quantized_delta = quantized - previous_quantized
-        requested_direction = direction
-        if abs(quantized_delta) >= J1_COMMAND_STEP_DEG - 1e-9:
-            requested_direction = 1 if quantized_delta > 0.0 else -1
-
-        if requested_direction and requested_direction != direction:
-            target_offset = (
-                J1_POSITIVE_OFFSET_DEG
-                if requested_direction > 0
-                else J1_NEGATIVE_OFFSET_DEG
-            )
-            takeup_distance = abs(target_offset - offset_deg)
-            fast_distance = max(0.0, takeup_distance - slow_zone_deg)
-            progressed = 0.0
-            takeup_controls = np.asarray(
-                commands[-1].control_deg,
-                dtype=float,
-            )
-            takeup_sign = 1.0 if target_offset > offset_deg else -1.0
-
-            while progressed < takeup_distance - 1e-9:
-                step_deg = min(
-                    J1_COMMAND_STEP_DEG,
-                    takeup_distance - progressed,
-                )
-                is_fast = progressed < fast_distance - 1e-9
-                interval_s = (
-                    J1_BACKLASH_FAST_INTERVAL_S
-                    if is_fast
-                    else J1_BACKLASH_SLOW_INTERVAL_S
-                )
-                offset_deg += takeup_sign * step_deg
-                progressed += step_deg
-                takeup_controls = takeup_controls.copy()
-                takeup_controls[0] = previous_quantized + offset_deg
-                append_command(
-                    time_s=commands[-1].time_s + interval_s,
-                    phase=(
-                        "J1_BACKLASH_FAST"
-                        if is_fast
-                        else "J1_BACKLASH_SLOW"
-                    ),
-                    controls=takeup_controls,
-                    ideal_j1_deg=previous_ideal,
-                    quantized_j1_deg=previous_quantized,
-                    offset=offset_deg,
-                    motion_direction=requested_direction,
-                )
-            direction = requested_direction
-
-        sent = quantize_non_j1_controls(ideal, first_controls)
-        sent[0] = quantized + offset_deg
-        append_command(
-            time_s=commands[-1].time_s + nominal_interval_s,
-            phase=frame.phase,
-            controls=sent,
-            ideal_j1_deg=float(ideal[0]),
-            quantized_j1_deg=quantized,
-            offset=offset_deg,
-            motion_direction=direction,
-        )
-        previous_ideal = float(ideal[0])
-        previous_quantized = quantized
-
-    if neutralize_j1:
-        neutral_controls = np.asarray(commands[-1].control_deg, dtype=float)
-        while abs(offset_deg) > 1e-9:
-            step_deg = min(J1_COMMAND_STEP_DEG, abs(offset_deg))
-            offset_deg -= math.copysign(step_deg, offset_deg)
-            neutral_controls = neutral_controls.copy()
-            neutral_controls[0] = previous_quantized + offset_deg
-            append_command(
-                time_s=commands[-1].time_s + J1_BACKLASH_SLOW_INTERVAL_S,
-                phase="J1_BACKLASH_NEUTRAL",
-                controls=neutral_controls,
-                ideal_j1_deg=previous_ideal,
-                quantized_j1_deg=previous_quantized,
-                offset=offset_deg,
-                motion_direction=0,
-            )
-
-    return commands
+    return plan_vertical("RAISE", (x, y, z), config.MIN_TRAVEL_Z_MM, speed)
 
 
-def run_frames(
-    frames: Sequence[Frame],
-    *,
-    send: bool,
-    robot_ip: str,
-    robot_port: int,
-    neutralize_j1: bool = False,
-) -> None:
-    """Print actuator output and optionally send the same five values."""
+def _travel(phase: str, start: JointAngles, goal: JointAngles, speed: float) -> list[Step]:
+    """A joint move between two high poses, refused if it would dip on the way."""
 
-    if not 1 <= robot_port <= 65535:
-        raise ValueError("robot_port must be between 1 and 65535")
-    commands = _prepare_actuator_commands(
-        frames,
-        neutralize_j1=neutralize_j1,
-    )
+    steps = plan_joint_move(phase, start, goal, speed)
+    if any(forward_kinematics(s.angles).tcp[2] < config.MIN_TRAVEL_Z_MM - 1.0 for s in steps):
+        raise IKError(f"{phase} would dip below {config.MIN_TRAVEL_Z_MM:.0f} mm; park the arm first")
+    return steps
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if send else None
-    sequence = int(time.time() * 1000)
-    start_time = time.monotonic()
+
+def _end_pose(steps: Sequence[Step], fallback: JointAngles) -> JointAngles:
+    return next((s.angles for s in reversed(steps) if s.angles is not None), fallback)
+
+
+def plan_goto(target: Point, start: JointAngles, speed: float = 1.0) -> list[Step]:
+    """Travel to above the target, then move straight down to it (cup down)."""
+
+    x, y, z = target
+    hover = max(z, config.MIN_TRAVEL_Z_MM)
+    steps = _raise_first(start, speed)
+    steps += _travel("GOTO", _end_pose(steps, start), solve_ik(x, y, hover), speed)
+    steps += plan_vertical("LOWER", (x, y, hover), z, speed)
+    check_clearance(steps)
+    return steps
+
+
+def plan_park(start: JointAngles, speed: float = 1.0) -> list[Step]:
+    steps = _raise_first(start, speed)
+    steps += _travel("PARK", _end_pose(steps, start), PARK, speed)
+    check_clearance(steps)
+    return steps
+
+
+def plan_pick_and_place(pick: Point, place: Point, start: JointAngles, speed: float = 1.0) -> list[Step]:
+    """Full cycle: approach, grab, carry, release, return to park.
+
+    pick  is the top of the sheet; the cup is pushed GRASP_PRESS_MM below it.
+    place is where the sheet is released (above a bin).
+    """
+
+    if not 0.05 <= speed <= 1.0:
+        raise ValueError("speed must be between 0.05 and 1.0")
+    carry = config.CARRY_Z_MM
+    if place[2] > carry or pick[2] >= carry:
+        raise ValueError(f"pick and place heights must be below the carry height ({carry:.0f} mm)")
+    grab = (pick[0], pick[1], pick[2] - config.GRASP_PRESS_MM)
+    above_pick = (pick[0], pick[1], carry)
+    above_place = (place[0], place[1], carry)
+
+    steps = [Step("START", 0.0, vacuum=(False, False))]
+    steps += _raise_first(start, speed)
+    steps += _travel("APPROACH", _end_pose(steps, start), solve_ik(*above_pick), speed)
+    steps += plan_vertical("DESCEND", above_pick, grab[2], speed)
+    steps.append(Step("SUCTION_ON", config.GRAB_WAIT_S, vacuum=(True, False)))
+    steps += plan_vertical("LIFT", grab, carry, speed)
+    steps += plan_carry("CARRY", above_pick, above_place, speed)
+    steps += plan_vertical("LOWER", above_place, place[2], speed)
+    steps.append(Step("VENT", config.VENT_S, vacuum=(False, True)))
+    steps.append(Step("RELEASED", config.SETTLE_S, vacuum=(False, False)))
+    steps += plan_vertical("RETREAT", place, carry, speed)
+    steps += _travel("RETURN", _end_pose(steps, start), PARK, speed)
+    check_clearance(steps)
+    return steps
+
+
+def run_steps(steps: Sequence[Step], link: ArmLink, on_step: Callable[[Step], None] | None = None) -> None:
+    """Send each step and keep time. On any error or Ctrl+C, stop the arm.
+
+    If the link is slow the motion runs late rather than skipping ahead.
+    """
+
     try:
-        for index, command in enumerate(commands):
-            remaining = start_time + command.time_s - time.monotonic()
-            if remaining > 0.0:
-                time.sleep(remaining)
+        # Convert everything first: a bad pose is reported before anything moves.
+        commands = [None if s.angles is None else to_command(s.angles) for s in steps]
+        due = link.clock()
+        for step, command in zip(steps, commands):
+            if command is not None:
+                link.move(command)
+            if step.vacuum is not None:
+                link.vacuum(*step.vacuum)
+            if on_step:
+                on_step(step)
+            due = max(due + step.duration_s, link.clock())
+            link.wait_until(due)
+    except BaseException:
+        try:
+            link.stop()
+        except ArmLinkError as error:
+            print(f"WARNING: could not send stop ({error}). Cut the power if the arm is still moving.")
+        raise
 
-            rounded = tuple(int(round(value)) for value in command.control_deg)
-            values = " ".join(f"{value:3d}" for value in rounded)
-            print(
-                f"t={command.time_s:6.2f}s "
-                f"phase={command.phase:<20} "
-                f"control_deg={values} "
-                f"j1_ideal={command.j1_ideal_deg:7.3f} "
-                f"j1_grid={command.j1_quantized_deg:6.1f} "
-                f"j1_offset={command.j1_offset_deg:+6.3f}",
-                flush=True,
-            )
-            if sock is not None:
-                sock.sendto(
-                    _payload(sequence + index, command.control_deg),
-                    (robot_ip, robot_port),
-                )
-    finally:
-        if sock is not None:
-            sock.close()
+
+def describe(steps: Sequence[Step]) -> str:
+    """One line per phase: duration, and where the cup ends up."""
+
+    rows: list[list] = []
+    for step in steps:
+        if not rows or rows[-1][0] != step.phase:
+            rows.append([step.phase, 0.0, None])
+        rows[-1][1] += step.duration_s
+        rows[-1][2] = step
+    lines = []
+    for phase, seconds, last in rows:
+        if last.angles is None:
+            detail = f"pump {'on' if last.vacuum[0] else 'off'}, valve {'open' if last.vacuum[1] else 'closed'}"
+        else:
+            tcp = forward_kinematics(last.angles).tcp
+            c = to_command(last.angles)
+            detail = (f"cup ({tcp[0]:4.0f},{tcp[1]:5.0f},{tcp[2]:4.0f})  "
+                      f"base {c.base:5.1f}  shoulder {c.shoulder:5.1f}  elbow {c.elbow:5.1f}  wrist {c.wrist:5.1f}")
+        lines.append(f"{phase:11s}{seconds:5.1f} s  {detail}")
+    lines.append(f"{'total':11s}{sum(s.duration_s for s in steps):5.1f} s")
+    return "\n".join(lines)
+
+
+def _point(values: Sequence[float], default_z: float | None = None) -> Point:
+    if len(values) == 2 and default_z is not None:
+        return (values[0], values[1], default_z)
+    if len(values) != 3:
+        raise ValueError("a point needs X Y Z" if default_z is None else "a point needs X Y [Z]")
+    return (values[0], values[1], values[2])
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pick", nargs=3, type=float, required=True)
-    parser.add_argument("--place", nargs=3, type=float, required=True)
-    parser.add_argument(
-        "--current-control",
-        nargs=5,
-        type=float,
-        required=True,
-        metavar=CONTROL_NAMES,
-    )
-    parser.add_argument("--lift-mm", type=float, default=DEFAULT_LIFT_MM)
-    parser.add_argument("--rate-hz", type=float, default=DEFAULT_RATE_HZ)
-    parser.add_argument(
-        "--speed-scale",
-        type=float,
-        default=1.0,
-        help="0.1-2.0; 0.5 is half speed, 1.0 is baseline",
-    )
-    parser.add_argument(
-        "--gripper-open-deg",
-        type=float,
-        default=DEFAULT_GRIPPER_OPEN_DEG,
-    )
-    parser.add_argument(
-        "--gripper-closed-deg",
-        type=float,
-        default=DEFAULT_GRIPPER_CLOSED_DEG,
-    )
-    parser.add_argument("--send", action="store_true")
-    parser.add_argument("--robot-ip", default=DEFAULT_ROBOT_IP)
-    parser.add_argument("--robot-port", type=int, default=DEFAULT_ROBOT_PORT)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    task = parser.add_mutually_exclusive_group(required=True)
+    task.add_argument("--bin", choices=sorted(config.BINS_MM), help="pick a sheet and drop it in this bin")
+    task.add_argument("--place", type=float, nargs=3, metavar=("X", "Y", "Z"), help="pick and release here")
+    task.add_argument("--goto", type=float, nargs=3, metavar=("X", "Y", "Z"), help="only move the cup there")
+    task.add_argument("--park", action="store_true", help="only return to the resting pose")
+    parser.add_argument("--pick", type=float, nargs="+", metavar="MM",
+                        help="X Y [Z] of the sheet (default: PICKUP_MM in arm_config)")
+    parser.add_argument("--speed", type=float, default=1.0, help="0.05-1.0, fraction of the configured speeds")
+    parser.add_argument("--send", action="store_true", help="move the real arm")
+    parser.add_argument("--port", default=os.environ.get("ARM_PORT"), help="Arduino serial port")
+    parser.add_argument("--host", default=os.environ.get("ARM_HOST"), help="address of the Pi bridge")
     return parser
 
 
-def main() -> None:
-    args = _build_parser().parse_args()
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not 0.05 <= args.speed <= 1.0:
+        parser.error("--speed must be between 0.05 and 1.0")
+    if args.send and not (args.port or args.host):
+        parser.error("--send needs --port or --host")
+    if args.send and not config.CALIBRATED:
+        parser.error("arm_config.CALIBRATED is False. Calibrate the servos first (arm/README.md); "
+                     "the jog tool works meanwhile.")
+
+    link = None
     try:
-        frames = plan_pick_and_place(
-            args.pick,
-            args.place,
-            args.current_control,
-            lift_mm=args.lift_mm,
-            rate_hz=args.rate_hz,
-            speed_scale=args.speed_scale,
-            gripper_open_deg=args.gripper_open_deg,
-            gripper_closed_deg=args.gripper_closed_deg,
-        )
-        run_frames(
-            frames,
-            send=args.send,
-            robot_ip=args.robot_ip,
-            robot_port=args.robot_port,
-        )
-    except (IKError, ValueError) as error:
-        raise SystemExit(str(error)) from error
+        # A dry run ignores --port/--host entirely and talks to the simulator.
+        link = open_link(args.port, args.host) if args.send else open_link()
+        start = link.joints()
+        if args.park:
+            steps = plan_park(start, args.speed)
+        elif args.goto:
+            steps = plan_goto(_point(args.goto), start, args.speed)
+        else:
+            pick = _point(args.pick, config.PICKUP_MM[2]) if args.pick else config.PICKUP_MM
+            place = config.BINS_MM[args.bin] if args.bin else _point(args.place)
+            steps = plan_pick_and_place(pick, place, start, args.speed)
+        if not steps:
+            print("Already there.")
+            return
+        print(describe(steps))
+        if not args.send:
+            run_steps_without_waiting(steps, link)
+            print("\nDry run only: nothing was sent to hardware. Add --send with --port or --host.")
+            return
+        shown = [""]
+
+        def progress(step: Step) -> None:
+            if step.phase != shown[0]:
+                shown[0] = step.phase
+                print("->", step.phase, flush=True)
+
+        run_steps(steps, link, progress)
+        print("Done.")
+    except KeyboardInterrupt:
+        raise SystemExit("\nStopped. Pump and valve are off.")
+    except (ValueError, ArmLinkError) as error:  # IKError is a ValueError
+        raise SystemExit(f"Error: {error}") from error
+    finally:
+        if link is not None:
+            link.close()
+
+
+def run_steps_without_waiting(steps: Sequence[Step], link: ArmLink) -> None:
+    """Dry run: push every command through the simulator on a pretend clock."""
+
+    now = [0.0]
+    link.clock = lambda: now[0]
+    link.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    run_steps(steps, link)
 
 
 if __name__ == "__main__":

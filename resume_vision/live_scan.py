@@ -23,9 +23,10 @@ from scan_ocr import deskew, flatten, ocr, sharpness
 
 DETECT_WIDTH = 800          # frames are shrunk to this width to look for the page
 MIN_AREA, MAX_AREA = 0.04, 0.95     # page size as a fraction of the frame
-STILL_SECONDS = 1.0         # a page must hold still this long before it is read
+STILL_SECONDS = 0.1         # a page must hold still this long before it is read
 LOST_SECONDS = 0.7          # a page missing this long is treated as removed
-MOVE_TOL = 0.012            # allowed corner movement, as a fraction of the frame diagonal
+MOVE_TOL = 0.05             # allowed corner movement between frames, fraction of frame diagonal
+MOVE_FRAMES = 5             # moving frames in a row that restart the stillness timer
 SAME_PAGE = 0.6             # thumbnail correlation below this means a different page
 FLAT_LEVEL = 2.5            # thumbnail detail below this means a surface with nothing on it
 CHANGE_FRAMES = 3           # frames in a row that must differ before acting
@@ -266,16 +267,21 @@ class Tracker:
     States:
         searching: no page.
         settling: a page is visible; waiting for it to hold still for STILL_SECONDS.
+            Movement is measured from the last steady frame, so slow drift does not add up.
+            Only MOVE_FRAMES moving frames in a row restart the timer.
         reading: one frame has been handed out to be read.
         shown: the result is on screen.
     From reading or shown, the tracker returns to settling if, for CHANGE_FRAMES frames in
-    a row, the corners are more than 3 x MOVE_TOL from where they were or same_page() says
-    the content differs. A page missing for LOST_SECONDS returns it to searching.
+    a row, the corners are more than 3 x MOVE_TOL from the last steady position or
+    same_page() says the content differs. A page missing for LOST_SECONDS returns it to searching.
 
     Attributes:
         state: current state name.
         result: latest result for the page now in view, or None.
         token: number identifying the current page; results for older tokens are dropped.
+        anchor: corners from the last steady frame.
+        moved: latest corner movement from anchor, as a fraction of the frame diagonal.
+        progress: 0 to 1, how much of STILL_SECONDS has passed while settling.
     """
 
     def __init__(self):
@@ -288,7 +294,8 @@ class Tracker:
         self.state, self.result = "searching", None
         self.anchor = self.best = self.reference = self.lost_since = None
         self.token += 1
-        self.strikes = 0
+        self.strikes = self.move_strikes = 0
+        self.moved = self.progress = 0.0
 
     def settle(self, now, corners):
         """
@@ -300,14 +307,17 @@ class Tracker:
         """
         self.state, self.result, self.best = "settling", None, None
         self.anchor, self.still_since, self.strikes = corners, now, 0
+        self.move_strikes, self.progress = 0, 0.0
         self.token += 1
 
     def update(self, now, frame, corners):
         """
         Take one frame into account.
 
-        While settling, the sharpest frame seen since the page stopped moving is kept (focus
-        measured on the page area), and that frame is the one handed out for reading.
+        While settling, the sharpest steady frame seen since the timer started is kept (focus
+        measured on the page area), and that frame is the one handed out for reading. Frames
+        that moved more than MOVE_TOL are never kept. In every state a steady frame becomes
+        the new anchor, so the tracker follows slow drift.
 
         Args:
             now: time in seconds, increasing between calls.
@@ -328,10 +338,16 @@ class Tracker:
             self.settle(now, corners)
         corners = align_corners(corners, self.anchor)
         moved = np.linalg.norm(corners - self.anchor, axis=1).max() / np.hypot(*frame.shape[:2])
+        self.moved = float(moved)
 
         if self.state == "settling":
             if moved > MOVE_TOL:
-                self.settle(now, corners)
+                self.move_strikes += 1
+                if self.move_strikes >= MOVE_FRAMES:
+                    self.settle(now, corners)
+                return None
+            self.move_strikes, self.anchor = 0, corners
+            self.progress = min((now - self.still_since) / STILL_SECONDS, 1.0)
             x, y, w, h = cv2.boundingRect(corners.astype(np.int32))
             crop = frame[max(y, 0):y + h, max(x, 0):x + w]
             focus = sharpness(crop) if crop.size else 0.0
@@ -347,6 +363,8 @@ class Tracker:
         differs = (moved > 3 * MOVE_TOL
                    or not same_page(self.reference, thumbnail(frame, corners)))
         self.strikes = self.strikes + 1 if differs else 0
+        if not differs:
+            self.anchor = corners           # follow slow drift
         if self.strikes >= CHANGE_FRAMES:
             self.settle(now, corners)
         return None
@@ -490,6 +508,11 @@ def draw(frame, corners, tracker):
     else:
         lines = [{"searching": "Show a page", "settling": "Hold still",
                   "reading": "Reading..."}.get(tracker.state, "")]
+        if tracker.state == "settling" and corners is None:
+            lines.append("page outline lost")
+        elif tracker.state == "settling":
+            lines.append(f"movement {tracker.moved:.1%}  limit {MOVE_TOL:.1%}")
+            lines.append(f"steady {tracker.progress:.0%}")
     for i, line in enumerate(lines):
         size = 1.1 if i == 0 else 0.6
         org = (15, 40 + 35 * i)

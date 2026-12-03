@@ -1,181 +1,74 @@
 #!/usr/bin/env python3
-"""Scan upright TCP reach in the J1-centred control coordinate system."""
+"""Report how far the cup can reach, and whether the configured spots work."""
 
 from __future__ import annotations
 
 import argparse
-import math
-from typing import Sequence
 
 import numpy as np
 
-from robot_inverse_kinematics import (
-    IKError,
-    control_to_joint,
-    joint_to_control,
-    solve_ik,
-)
-
-def _reachable_radii(
-    base_z_mm: float,
-    radii_mm: np.ndarray,
-    initial_q_rad: np.ndarray,
-) -> list[float]:
-    reachable: list[float] = []
-    q_seed = initial_q_rad
-    for radius in radii_mm:
-        try:
-            solution = solve_ik([radius, 0.0, base_z_mm], q_seed)
-            joint_to_control(solution.q_rad, 125.0)
-        except (IKError, ValueError):
-            continue
-        reachable.append(float(radius))
-        q_seed = solution.q_rad
-    return reachable
+import arm_config as config
+from robot_inverse_kinematics import solve_ik, to_command
 
 
-def _intervals(values: Sequence[float], step_mm: float) -> list[tuple[float, float]]:
-    if not values:
-        return []
-    result: list[tuple[float, float]] = []
-    start = previous = float(values[0])
-    for value in values[1:]:
-        value = float(value)
-        if value - previous > step_mm * 1.5:
-            result.append((start, previous))
-            start = value
-        previous = value
-    result.append((start, previous))
-    return result
+def is_reachable(x: float, y: float, z: float) -> tuple[bool, str]:
+    """(True, "") if the arm can put the cup there, else (False, reason)."""
+
+    try:
+        to_command(solve_ik(x, y, z))
+    except ValueError as error:  # IKError is a ValueError
+        return False, str(error)
+    return True, ""
 
 
-def _format_intervals(intervals: Sequence[tuple[float, float]]) -> str:
-    if not intervals:
-        return "unreachable"
-    return ", ".join(f"{start:.0f}-{end:.0f} mm" for start, end in intervals)
+def radius_ranges(z: float, step_mm: float = 1.0) -> list[tuple[float, float]]:
+    """Reachable distances from the base axis at height z, straight ahead."""
+
+    ranges: list[tuple[float, float]] = []
+    start = previous = None
+    for radius in np.arange(config.MIN_REACH_MM, 500.0, step_mm):
+        if is_reachable(float(radius), 0.0, z)[0]:
+            if start is None:
+                start = float(radius)
+            previous = float(radius)
+        elif start is not None:
+            ranges.append((start, previous))
+            start = None
+    if start is not None:
+        ranges.append((start, previous))
+    return ranges
 
 
-def _suggest_straight_transfer(
-    common_radii: Sequence[float],
-    lifted_radii: Sequence[float],
-    base_z_mm: float,
-    step_mm: float,
-) -> str | None:
-    if not common_radii or not lifted_radii:
-        return None
+def configured_spots() -> dict[str, list[tuple[float, float, float]]]:
+    """Every point a pick-and-place visits for the layout in arm_config."""
 
-    outer_radius = max(common_radii) - step_mm
-    inner_clearance = min(lifted_radii) + step_mm
-    if outer_radius <= inner_clearance:
-        return None
-
-    lateral = math.sqrt(outer_radius**2 - inner_clearance**2)
-    distance = 2.0 * lateral
-    return (
-        f"pick=[{inner_clearance:.0f}, {-lateral:.0f}, {base_z_mm:.0f}] "
-        f"place=[{inner_clearance:.0f}, {lateral:.0f}, {base_z_mm:.0f}] "
-        f"straight_distance={distance:.0f} mm"
-    )
-
-
-def scan_workspace(
-    *,
-    grasp_z_mm: Sequence[float],
-    lift_mm: float,
-    radius_min_mm: float,
-    radius_max_mm: float,
-    radius_step_mm: float,
-    current_control_deg: Sequence[float],
-) -> None:
-    if lift_mm <= 0.0:
-        raise ValueError("lift_mm must be positive")
-    if radius_step_mm <= 0.0 or radius_max_mm <= radius_min_mm:
-        raise ValueError("invalid radius scan range")
-    grasp_z_values = np.asarray(grasp_z_mm, dtype=float)
-    if (
-        grasp_z_values.ndim != 1
-        or grasp_z_values.size == 0
-        or not np.all(np.isfinite(grasp_z_values))
-    ):
-        raise ValueError("grasp_z_mm must contain finite values")
-
-    radii = np.arange(
-        radius_min_mm,
-        radius_max_mm + radius_step_mm * 0.5,
-        radius_step_mm,
-    )
-    initial_q = control_to_joint(current_control_deg)
-
-    print("coordinate_frame=J1 axis centre; z values are used directly")
-
-    for grasp_base_z in grasp_z_values:
-        grasp_base_z = float(grasp_base_z)
-        lifted_base_z = grasp_base_z + lift_mm
-        grasp_radii = _reachable_radii(grasp_base_z, radii, initial_q)
-        lifted_radii = _reachable_radii(lifted_base_z, radii, initial_q)
-        common = sorted(set(grasp_radii).intersection(lifted_radii))
-
-        print(
-            f"grasp_z={grasp_base_z:.0f} mm"
-        )
-        print(
-            "  grasp_radius="
-            f"{_format_intervals(_intervals(grasp_radii, radius_step_mm))}"
-        )
-        print(
-            f"  lifted_base_z={lifted_base_z:.0f} mm "
-            "lifted_radius="
-            f"{_format_intervals(_intervals(lifted_radii, radius_step_mm))}"
-        )
-        print(
-            "  common_radius="
-            f"{_format_intervals(_intervals(common, radius_step_mm))}"
-        )
-        suggestion = _suggest_straight_transfer(
-            common,
-            lifted_radii,
-            grasp_base_z,
-            radius_step_mm,
-        )
-        if suggestion is not None:
-            print(f"  conservative_candidate: {suggestion}")
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--grasp-z-mm",
-        type=float,
-        nargs="+",
-        default=(0.0, 20.0, 60.0),
-        help="candidate TCP Z coordinates relative to the J1 axis centre",
-    )
-    parser.add_argument("--lift-mm", type=float, default=80.0)
-    parser.add_argument("--radius-min-mm", type=float, default=100.0)
-    parser.add_argument("--radius-max-mm", type=float, default=500.0)
-    parser.add_argument("--radius-step-mm", type=float, default=10.0)
-    parser.add_argument(
-        "--current-control",
-        type=float,
-        nargs=5,
-        default=(90.0, 60.0, 90.0, 80.0, 125.0),
-    )
-    return parser
+    px, py, pz = config.PICKUP_MM
+    spots = {"pickup": [(px, py, pz - config.GRASP_PRESS_MM), (px, py, config.CARRY_Z_MM)]}
+    for name, (x, y, z) in config.BINS_MM.items():
+        spots[name] = [(x, y, z), (x, y, config.CARRY_Z_MM)]
+    return spots
 
 
 def main() -> None:
-    args = _build_parser().parse_args()
-    try:
-        scan_workspace(
-            grasp_z_mm=args.grasp_z_mm,
-            lift_mm=args.lift_mm,
-            radius_min_mm=args.radius_min_mm,
-            radius_max_mm=args.radius_max_mm,
-            radius_step_mm=args.radius_step_mm,
-            current_control_deg=args.current_control,
-        )
-    except ValueError as error:
-        raise SystemExit(str(error)) from error
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--heights", type=float, nargs="+", default=[0, 50, 100, 150, 200, 220, 250],
+                        help="cup heights above the table, mm")
+    args = parser.parse_args()
+
+    print("height  reachable distance from base axis (cup pointing down)")
+    for z in args.heights:
+        found = radius_ranges(z)
+        text = ", ".join(f"{a:.0f}-{b:.0f} mm" for a, b in found) or "unreachable"
+        print(f"{z:5.0f}   {text}")
+
+    print("\nconfigured spots")
+    failed = False
+    for name, points in configured_spots().items():
+        reasons = [reason for point in points for ok, reason in [is_reachable(*point)] if not ok]
+        failed = failed or bool(reasons)
+        print(f"  {name:15s} {'ok' if not reasons else 'PROBLEM: ' + '; '.join(reasons)}")
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
